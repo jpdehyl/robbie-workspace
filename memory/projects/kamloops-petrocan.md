@@ -61,3 +61,11 @@
 - **Total labour Jan 26:** $279
 
 **Timesheet Drive:** https://docs.google.com/spreadsheets/d/14_buwh7wJsTR_XTQ-EpjKZJjA7lGWk6q/edit
+
+## Daily Log
+
+### Jan 27, 2026
+- Oscar llegó al sitio
+- 3-4 personas haciendo demo
+- ~1 bin lleno (casi)
+- Trevor informado → dijo que siguieran
