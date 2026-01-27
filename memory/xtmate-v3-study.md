@@ -121,3 +121,161 @@ XtMate puede exportar a formato ESX (XML) para importar directo a Xactimate.
 - [ ] Probar crear estimate via API
 - [ ] Integrar análisis de fotos
 - [ ] Documentar workflow completo PM → Estimator
+
+---
+
+## ESX Generator Deep Dive
+
+### Estructura XML Completa
+```xml
+<Xactimate version="28">
+  <Project>
+    <ProjectInfo>
+      <ProjectName>
+      <ClaimNumber>
+      <PolicyNumber>
+      <DateOfLoss>
+      <DateCreated>
+      <DateModified>
+    </ProjectInfo>
+    <InsuredInfo>
+      <Name>, <Phone>, <Email>
+      <Address> (Street, City, State, Zip)
+    </InsuredInfo>
+    <AdjusterInfo>
+      <Name>, <Phone>, <Email>
+    </AdjusterInfo>
+    <Estimate>
+      <TotalAmount>
+      <Levels>
+        <Level name="First Floor">
+          <Room name="Kitchen" category="KIT">
+            <Dimensions>
+              <SquareFeet>
+              <PerimeterLF>
+              <WallSF>
+              <CeilingSF>
+              <HeightFT>
+            </Dimensions>
+            <LineItems>
+              <LineItem>
+                <Selector>DRW>RMV</Selector>
+                <Description>R&R Drywall 1/2"</Description>
+                <Quantity>50.00</Quantity>
+                <Unit>SF</Unit>
+                <UnitPrice>2.50</UnitPrice>
+                <Total>125.00</Total>
+                <Category>DRW</Category>
+              </LineItem>
+            </LineItems>
+          </Room>
+        </Level>
+      </Levels>
+    </Estimate>
+    <Photos> (opcional)
+  </Project>
+</Xactimate>
+```
+
+### Diferencias con mi skill xtmate-estimator
+
+| Feature | Mi Skill | XtMate v3 |
+|---------|----------|-----------|
+| Levels/Floors | ❌ | ✅ |
+| Rooms | ❌ | ✅ |
+| Dimensions | ❌ | ✅ (SF, perimeter, wall, ceiling, height) |
+| Photos | ❌ | ✅ |
+| Insured Info | ❌ | ✅ |
+| Adjuster Info | ❌ | ✅ |
+| Claim/Policy # | ❌ | ✅ |
+| Selector codes | Básico | Completo (DRW>RMV format) |
+
+### Mejora Potencial para mi Skill
+Mi skill es bueno para:
+- Quick estimates desde descripción de scope
+- Generar line items rápido
+- Calcular totales con O&P
+
+XtMate es mejor para:
+- Estimates completos con rooms/levels
+- Tracking de fotos y documentación
+- Workflow con PM/Estimator
+- Export ESX completo para Xactimate
+
+**Conclusión:** Mi skill complementa XtMate, no lo reemplaza. Puedo generar line items rápido y luego importarlos a XtMate para el ESX completo.
+
+---
+
+## AI Endpoints Analysis
+
+### /api/ai/suggest-scope
+- Input: jobType (insurance/private), propertyAddress, estimateName
+- Output: 5-10 scope suggestions con category, item, description, quantity, unit
+- Model: Claude Sonnet 4.5
+- Uso: Cuando se crea un estimate nuevo
+
+### /api/ai/analyze-photo
+- Input: photoUrl, jobType, roomCategory, propertyType, existingContext
+- Output: 
+  - summary: descripción general del daño
+  - damageAssessments: tipo, severidad, área, descripción
+  - suggestedScopes: line items con selector, quantity, unit, priority
+  - confidence: 0-1
+- Model: Claude Sonnet 4.5 (vision)
+- Uso: Analizar fotos de daño para generar scope automáticamente
+
+---
+
+## Database Schema Key Tables
+
+### estimates
+```typescript
+{
+  id, userId, name, status, jobType,
+  projectNumber, projectType, scopes,
+  organizationId,
+  propertyAddress, propertyCity, propertyState, propertyZip,
+  claimNumber, policyNumber, carrierId,
+  workflowStatus, assignedPmId, assignedEstimatorId,
+  insuredName, insuredPhone, insuredEmail,
+  adjusterName, adjusterPhone, adjusterEmail,
+  dateOfLoss, createdAt, updatedAt
+}
+```
+
+### line_items
+```typescript
+{
+  id, estimateId, roomId, annotationId,
+  category,      // WTR, DRY, DEM, DRW, FLR, PNT, CLN
+  selector,      // Xactimate code (e.g., "DRW>RMV")
+  description,
+  quantity, unit, unitPrice, total,
+  source,        // manual, ai_generated, template
+  aiConfidence,
+  verified,
+  order, createdAt, updatedAt
+}
+```
+
+### photos
+```typescript
+{
+  id, estimateId, roomId, annotationId,
+  url, thumbnailUrl, filename, mimeType, sizeBytes,
+  photoType,     // BEFORE, DURING, AFTER, DAMAGE, EQUIPMENT, OVERVIEW
+  caption,
+  takenAt, latitude, longitude,
+  order, createdAt
+}
+```
+
+### Project Types
+| Code | Label | Description |
+|------|-------|-------------|
+| E | Emergency | Insurance emergency (water mitigation, board-up) |
+| R | Repairs | Insurance repairs/reconstruction |
+| P | Private Repairs | Non-insurance repairs |
+| A | Private Emergency | Non-insurance emergency |
+| C | Contents | Personal property |
+| Z | Full Service | E+R+C combined |
