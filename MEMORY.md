@@ -171,3 +171,28 @@ JP's Mac has YouTube Music integration at `~/youtube-dj/`:
 - Oscar: $28/hr
 - Crew Cathy: $30/hr
 - Solo compartir con Paola
+
+### Timesheet = SOLO HORAS
+- Google Sheets timesheets son para tracking de horas solamente
+- NO agregar tarifas/rates — son info privada
+- Rates solo van en PBS (interno) y notas privadas
+
+---
+
+## 2026-01-27 - Server Hardening
+
+### Security Config Implementada
+- UFW firewall activo (deny incoming)
+- Solo Tailscale 100.64.0.0/10 puede conectarse
+- fail2ban activo
+- SSH: no passwords, no root login
+- IPv6 deshabilitado
+- Permisos credenciales: 700
+
+### Nightly Work Process (Kaizen)
+1. Planear mejora con Tom/Claude
+2. Pedir crítica antes de empezar
+3. Ejecutar (pequeño e iterativo)
+4. Documentar
+5. Pedir feedback después
+6. Si Tom offline → guardar preguntas para después
