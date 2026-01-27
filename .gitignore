@@ -1,0 +1,37 @@
+# Private files - DO NOT COMMIT
+private/
+
+# Node modules
+node_modules/
+**/node_modules/
+
+# Python virtual environments
+venv/
+**/venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+
+# Auth tokens
+auth_url.txt
+cal_auth.txt
+gcloud_auth.txt
+gmail_send_auth.txt
+*.token
+
+# Temporary files
+downloads/
+canvas/
+*.tmp
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Editor files
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

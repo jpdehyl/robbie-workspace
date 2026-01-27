@@ -1,0 +1,11 @@
+{
+  "name": "dehyl-import",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "import": "node import-history.js"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.39.0"
+  }
+}
