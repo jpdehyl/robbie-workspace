@@ -124,7 +124,7 @@ for (let i = 1; i < Math.min(lines.length, 5); i++) {
 
 **BlueBubbles API:**
 - URL: `https://[cloudflare-tunnel]` (cambia cada restart)
-- Auth: `?password=XtMate2026`
+- Auth: `?password=<see .env file>`
 - Endpoint: `POST /api/v1/message/text`
 
 ---

@@ -6,17 +6,106 @@
  */
 
 import express from 'express';
-import { execSync, exec } from 'child_process';
-import { readFileSync, readdirSync, existsSync } from 'fs';
-import { join } from 'path';
+import crypto from 'crypto';
+import { execSync } from 'child_process';
+import { readFileSync, readdirSync, existsSync, appendFileSync, mkdirSync, statSync } from 'fs';
+import { join, dirname } from 'path';
+import { fileURLToPath } from 'url';
 import 'dotenv/config';
 
+const __dirname = dirname(fileURLToPath(import.meta.url));
+
 const app = express();
-app.use(express.json());
 
 const PORT = process.env.PORT || 3457;
+const VAPI_SECRET = process.env.VAPI_WEBHOOK_SECRET;
+const LOG_DIR = process.env.LOG_DIR || join(__dirname, 'logs');
+const LOG_LEVEL = process.env.LOG_LEVEL || 'info'; // debug, info, warn, error
 
-// Contact directory
+// Ensure log directory exists
+if (!existsSync(LOG_DIR)) {
+  mkdirSync(LOG_DIR, { recursive: true });
+}
+
+// =============================================================================
+// Structured Logging
+// =============================================================================
+
+const LOG_LEVELS = { debug: 0, info: 1, warn: 2, error: 3 };
+
+function log(level, message, data = {}) {
+  if (LOG_LEVELS[level] < LOG_LEVELS[LOG_LEVEL]) return;
+
+  const entry = {
+    timestamp: new Date().toISOString(),
+    level,
+    message,
+    ...data
+  };
+
+  const line = JSON.stringify(entry);
+
+  // Console output
+  const color = { debug: '\x1b[36m', info: '\x1b[32m', warn: '\x1b[33m', error: '\x1b[31m' }[level];
+  console.log(`${color}[${level.toUpperCase()}]\x1b[0m ${message}`, Object.keys(data).length ? data : '');
+
+  // File output
+  const logFile = join(LOG_DIR, `robbie-${new Date().toISOString().split('T')[0]}.log`);
+  appendFileSync(logFile, line + '\n');
+}
+
+// =============================================================================
+// Vapi Webhook Signature Validation
+// =============================================================================
+
+function validateVapiSignature(req, rawBody) {
+  if (!VAPI_SECRET) {
+    log('warn', 'VAPI_WEBHOOK_SECRET not configured - skipping signature validation');
+    return true;
+  }
+
+  const signature = req.headers['x-vapi-signature'];
+  if (!signature) {
+    log('warn', 'Missing x-vapi-signature header');
+    return false;
+  }
+
+  const expectedSignature = crypto
+    .createHmac('sha256', VAPI_SECRET)
+    .update(rawBody)
+    .digest('hex');
+
+  const isValid = crypto.timingSafeEqual(
+    Buffer.from(signature),
+    Buffer.from(expectedSignature)
+  );
+
+  if (!isValid) {
+    log('warn', 'Invalid webhook signature', { received: signature.substring(0, 10) + '...' });
+  }
+
+  return isValid;
+}
+
+// Raw body parser for signature validation
+app.use('/vapi/webhook', express.raw({ type: 'application/json' }), (req, res, next) => {
+  const rawBody = req.body.toString();
+
+  if (!validateVapiSignature(req, rawBody)) {
+    return res.status(401).json({ error: 'Invalid signature' });
+  }
+
+  req.body = JSON.parse(rawBody);
+  next();
+});
+
+// JSON parser for other routes
+app.use(express.json());
+
+// =============================================================================
+// Configuration
+// =============================================================================
+
 const CONTACTS = {
   'oscar': { phone: '+522331244470', platform: 'whatsapp' },
   'paola': { phone: '+12365149654', platform: 'whatsapp' },
@@ -29,19 +118,29 @@ const CONTACTS = {
   'cathy': { phone: '+16045056688', platform: 'imessage' },
 };
 
-// Clawdbot sessions directory for WhatsApp logs
 const CLAWDBOT_SESSIONS_DIR = process.env.CLAWDBOT_SESSIONS_DIR || '/home/ubuntu/.clawdbot/agents/main/sessions';
-
-// BlueBubbles config for iMessage
 const BLUEBUBBLES_URL = process.env.BLUEBUBBLES_URL;
 const BLUEBUBBLES_PASSWORD = process.env.BLUEBUBBLES_PASSWORD;
-
-// Gmail account
 const GMAIL_ACCOUNT = process.env.GMAIL_ACCOUNT || 'jp@dehyl.ca';
+
+// Max lines to read from JSONL (prevents memory issues with large files)
+const MAX_JSONL_LINES = 500;
+
+// =============================================================================
+// Helper Functions
+// =============================================================================
+
+/**
+ * Read last N lines from a file efficiently (tail-like)
+ */
+function readLastLines(filePath, maxLines = MAX_JSONL_LINES) {
+  const content = readFileSync(filePath, 'utf-8');
+  const lines = content.split('\n').filter(l => l.trim());
+  return lines.slice(-maxLines);
+}
 
 /**
  * Parse TSV output from gog gmail search
- * Handles edge cases with tabs, special characters, and empty fields
  */
 function parseEmailTSV(tsvOutput) {
   const lines = tsvOutput.split('\n').filter(line => line.trim());
@@ -50,11 +149,9 @@ function parseEmailTSV(tsvOutput) {
     return { success: false, error: 'No emails found', emails: [] };
   }
 
-  // First line is header: ID\tDATE\tFROM\tSUBJECT\tLABELS\tTHREAD
   const headerLine = lines[0];
   const headers = headerLine.split('\t').map(h => h.trim().toLowerCase());
 
-  // Find column indices
   const dateIdx = headers.indexOf('date');
   const fromIdx = headers.indexOf('from');
   const subjectIdx = headers.indexOf('subject');
@@ -66,21 +163,16 @@ function parseEmailTSV(tsvOutput) {
   const emails = [];
 
   for (let i = 1; i < lines.length; i++) {
-    const line = lines[i];
-
-    // Split by tab, but handle case where fields might be empty
-    const parts = line.split('\t');
+    const parts = lines[i].split('\t');
 
     if (parts.length < Math.max(dateIdx, fromIdx, subjectIdx) + 1) {
-      continue; // Skip malformed lines
+      continue;
     }
 
     const date = parts[dateIdx]?.trim() || 'Unknown date';
     let from = parts[fromIdx]?.trim() || 'Unknown sender';
     const subject = parts[subjectIdx]?.trim() || '(no subject)';
 
-    // Clean up "from" field - extract name if present
-    // Format might be: "Name via Service" or "name@email.com" or "Name <email>"
     const nameMatch = from.match(/^([^<@]+)/);
     if (nameMatch) {
       from = nameMatch[1].trim();
@@ -92,12 +184,15 @@ function parseEmailTSV(tsvOutput) {
   return { success: true, emails };
 }
 
-/**
- * Check emails using gog CLI
- */
+// =============================================================================
+// Tool Functions
+// =============================================================================
+
 async function checkEmail(query = 'is:unread') {
   try {
     const cmd = `gog gmail search "${query.replace(/"/g, '\\"')}" --account ${GMAIL_ACCOUNT} --limit 5 --plain`;
+
+    log('debug', 'Executing email check', { query });
 
     const result = execSync(cmd, {
       encoding: 'utf-8',
@@ -115,10 +210,11 @@ async function checkEmail(query = 'is:unread') {
       return { success: true, message: 'No emails found matching that query.' };
     }
 
-    // Format for voice output
     const emailSummaries = parsed.emails.map((e, i) =>
       `${i + 1}. From ${e.from}: "${e.subject}"`
     );
+
+    log('info', 'Email check completed', { count: parsed.emails.length, query });
 
     return {
       success: true,
@@ -128,7 +224,7 @@ async function checkEmail(query = 'is:unread') {
     };
 
   } catch (error) {
-    console.error('Email check error:', error.message);
+    log('error', 'Email check failed', { error: error.message, query });
     return {
       success: false,
       message: `Could not check emails: ${error.message}`
@@ -136,9 +232,6 @@ async function checkEmail(query = 'is:unread') {
   }
 }
 
-/**
- * Read WhatsApp messages from Clawdbot JSONL session logs
- */
 function readWhatsAppGroup(hoursBack = 24, contactFilter = null) {
   try {
     if (!existsSync(CLAWDBOT_SESSIONS_DIR)) {
@@ -148,13 +241,12 @@ function readWhatsAppGroup(hoursBack = 24, contactFilter = null) {
       };
     }
 
-    // Find most recent session file
     const files = readdirSync(CLAWDBOT_SESSIONS_DIR)
       .filter(f => f.endsWith('.jsonl'))
       .map(f => ({
         name: f,
         path: join(CLAWDBOT_SESSIONS_DIR, f),
-        mtime: require('fs').statSync(join(CLAWDBOT_SESSIONS_DIR, f)).mtime
+        mtime: statSync(join(CLAWDBOT_SESSIONS_DIR, f)).mtime
       }))
       .sort((a, b) => b.mtime - a.mtime);
 
@@ -166,27 +258,26 @@ function readWhatsAppGroup(hoursBack = 24, contactFilter = null) {
     }
 
     const recentFile = files[0];
-    const content = readFileSync(recentFile.path, 'utf-8');
-    const lines = content.split('\n').filter(l => l.trim());
 
-    const cutoffTime = Date.now() - (hoursBack * 60 * 60 * 1000);
+    // Read only last N lines to prevent memory issues
+    const lines = readLastLines(recentFile.path, MAX_JSONL_LINES);
+
+    log('debug', 'Reading WhatsApp logs', { file: recentFile.name, linesRead: lines.length });
+
     const messages = [];
 
     for (const line of lines) {
       try {
         const entry = JSON.parse(line);
 
-        // Only process user messages (incoming WhatsApp messages)
         if (entry.role !== 'user') continue;
 
-        // Extract WhatsApp message format: [WhatsApp +phonenumber] message
         const waMatch = entry.content?.match(/^\[WhatsApp\s+(\+\d+)\]\s*(.+)$/s);
         if (!waMatch) continue;
 
         const phone = waMatch[1];
         const messageText = waMatch[2].trim();
 
-        // Apply contact filter if specified
         if (contactFilter) {
           const contact = Object.entries(CONTACTS).find(([name, info]) =>
             info.phone === phone || name.toLowerCase() === contactFilter.toLowerCase()
@@ -194,7 +285,6 @@ function readWhatsAppGroup(hoursBack = 24, contactFilter = null) {
           if (!contact || contact[1].phone !== phone) continue;
         }
 
-        // Find contact name
         const contactEntry = Object.entries(CONTACTS).find(([_, info]) => info.phone === phone);
         const contactName = contactEntry ? contactEntry[0] : phone;
 
@@ -206,12 +296,10 @@ function readWhatsAppGroup(hoursBack = 24, contactFilter = null) {
         });
 
       } catch (parseError) {
-        // Skip malformed JSON lines
         continue;
       }
     }
 
-    // Get most recent messages (last 10)
     const recentMessages = messages.slice(-10);
 
     if (recentMessages.length === 0) {
@@ -221,10 +309,11 @@ function readWhatsAppGroup(hoursBack = 24, contactFilter = null) {
       };
     }
 
-    // Format for voice output
     const formatted = recentMessages.map(m =>
       `${m.from}: "${m.message.substring(0, 100)}${m.message.length > 100 ? '...' : ''}"`
     );
+
+    log('info', 'WhatsApp read completed', { count: recentMessages.length, filter: contactFilter });
 
     return {
       success: true,
@@ -234,7 +323,7 @@ function readWhatsAppGroup(hoursBack = 24, contactFilter = null) {
     };
 
   } catch (error) {
-    console.error('WhatsApp read error:', error.message);
+    log('error', 'WhatsApp read failed', { error: error.message });
     return {
       success: false,
       message: `Could not read WhatsApp messages: ${error.message}`
@@ -242,12 +331,8 @@ function readWhatsAppGroup(hoursBack = 24, contactFilter = null) {
   }
 }
 
-/**
- * Send message via WhatsApp (using Clawdbot)
- */
 async function sendWhatsAppMessage(phone, message) {
   try {
-    // Use clawdbot CLI to send WhatsApp message
     const cmd = `echo "${message.replace(/"/g, '\\"')}" | clawdbot send --platform whatsapp --to "${phone}"`;
 
     execSync(cmd, {
@@ -255,17 +340,15 @@ async function sendWhatsAppMessage(phone, message) {
       timeout: 30000
     });
 
+    log('info', 'WhatsApp message sent', { phone });
     return { success: true, message: `Message sent to WhatsApp ${phone}` };
 
   } catch (error) {
-    console.error('WhatsApp send error:', error.message);
+    log('error', 'WhatsApp send failed', { error: error.message, phone });
     return { success: false, message: `Could not send WhatsApp message: ${error.message}` };
   }
 }
 
-/**
- * Send message via iMessage (using BlueBubbles API)
- */
 async function sendIMessage(phone, message) {
   if (!BLUEBUBBLES_URL || !BLUEBUBBLES_PASSWORD) {
     return {
@@ -288,12 +371,12 @@ async function sendIMessage(phone, message) {
       throw new Error(`BlueBubbles API error: ${response.status}`);
     }
 
+    log('info', 'iMessage sent', { phone });
     return { success: true, message: `iMessage sent to ${phone}` };
 
   } catch (error) {
-    console.error('iMessage send error:', error.message);
+    log('error', 'iMessage send failed', { error: error.message, phone });
 
-    // Check if it's a connection error (Mac might be off)
     if (error.message.includes('ECONNREFUSED') || error.message.includes('fetch failed')) {
       return {
         success: false,
@@ -305,9 +388,6 @@ async function sendIMessage(phone, message) {
   }
 }
 
-/**
- * Send message to contact (auto-detect platform)
- */
 async function sendMessage(contactName, message) {
   const contact = CONTACTS[contactName.toLowerCase()];
 
@@ -327,9 +407,6 @@ async function sendMessage(contactName, message) {
   return { success: false, message: `Unknown platform for contact ${contactName}` };
 }
 
-/**
- * Read messages from a contact
- */
 function readMessages(contactName) {
   const contact = CONTACTS[contactName.toLowerCase()];
 
@@ -343,7 +420,6 @@ function readMessages(contactName) {
   if (contact.platform === 'whatsapp') {
     return readWhatsAppGroup(24, contactName);
   } else if (contact.platform === 'imessage') {
-    // iMessage reading requires different approach (BlueBubbles API)
     return {
       success: false,
       message: 'Reading iMessage history is not yet implemented. I can only send iMessages for now.'
@@ -353,9 +429,6 @@ function readMessages(contactName) {
   return { success: false, message: `Cannot read messages for ${contactName}` };
 }
 
-/**
- * Check calendar events
- */
 function checkCalendar(daysAhead = 7) {
   try {
     const cmd = `gog calendar list --account ${GMAIL_ACCOUNT} --days ${daysAhead} --plain`;
@@ -369,17 +442,15 @@ function checkCalendar(daysAhead = 7) {
       return { success: true, message: `No events in the next ${daysAhead} days.` };
     }
 
+    log('info', 'Calendar check completed', { days: daysAhead });
     return { success: true, message: result.trim() };
 
   } catch (error) {
-    console.error('Calendar error:', error.message);
+    log('error', 'Calendar check failed', { error: error.message });
     return { success: false, message: `Could not check calendar: ${error.message}` };
   }
 }
 
-/**
- * Search Google Drive
- */
 function searchDrive(query) {
   try {
     const cmd = `gog drive search "${query.replace(/"/g, '\\"')}" --account ${GMAIL_ACCOUNT} --limit 5 --plain`;
@@ -393,10 +464,11 @@ function searchDrive(query) {
       return { success: true, message: 'No files found matching that query.' };
     }
 
+    log('info', 'Drive search completed', { query });
     return { success: true, message: result.trim() };
 
   } catch (error) {
-    console.error('Drive search error:', error.message);
+    log('error', 'Drive search failed', { error: error.message, query });
     return { success: false, message: `Could not search Drive: ${error.message}` };
   }
 }
@@ -408,15 +480,14 @@ function searchDrive(query) {
 app.post('/vapi/webhook', async (req, res) => {
   const { message } = req.body;
 
-  console.log('Received Vapi webhook:', JSON.stringify(message, null, 2));
+  log('debug', 'Received Vapi webhook', { type: message?.type });
 
-  // Handle different message types
   if (message?.type === 'function-call') {
     const { functionCall } = message;
     const toolName = functionCall?.name;
     const params = functionCall?.parameters || {};
 
-    console.log(`Tool call: ${toolName}`, params);
+    log('info', 'Tool call received', { tool: toolName, params });
 
     let result;
 
@@ -445,7 +516,7 @@ app.post('/vapi/webhook', async (req, res) => {
         result = { success: false, message: `Unknown tool: ${toolName}` };
     }
 
-    console.log(`Tool result:`, result);
+    log('info', 'Tool call completed', { tool: toolName, success: result.success });
 
     return res.json({
       results: [{
@@ -455,18 +526,15 @@ app.post('/vapi/webhook', async (req, res) => {
     });
   }
 
-  // Handle other message types (assistant-request, end-of-call, etc.)
   if (message?.type === 'assistant-request') {
-    // Return empty response - Vapi handles the assistant config
     return res.json({});
   }
 
   if (message?.type === 'end-of-call-report') {
-    console.log('Call ended:', message.endedReason);
+    log('info', 'Call ended', { reason: message.endedReason, duration: message.duration });
     return res.json({});
   }
 
-  // Default response
   res.json({});
 });
 
@@ -475,13 +543,14 @@ app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
     service: 'robbie-voice',
-    timestamp: new Date().toISOString()
+    timestamp: new Date().toISOString(),
+    uptime: process.uptime()
   });
 });
 
 // Start server
 app.listen(PORT, () => {
-  console.log(`Robbie Voice webhook running on port ${PORT}`);
+  log('info', 'Robbie Voice webhook started', { port: PORT });
   console.log(`Webhook URL: http://localhost:${PORT}/vapi/webhook`);
   console.log(`Health check: http://localhost:${PORT}/health`);
 });
